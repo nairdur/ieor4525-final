@@ -1,0 +1,15 @@
+{
+  "params": {
+    "learning_rate": 0.05,
+    "max_depth": 6,
+    "min_child_weight": 10,
+    "gamma": 0,
+    "subsample": 1.0,
+    "colsample_bytree": 1.0,
+    "reg_lambda": 300.0,
+    "reg_alpha": 3.0
+  },
+  "n_estimators": 5072,
+  "cv_rmse": 0.22841236309412521,
+  "cv_rmse_sd": 0.006620321530578264
+}
