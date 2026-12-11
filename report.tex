@@ -1,0 +1,497 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=0.9in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\setlist{itemsep=1pt,topsep=3pt,parsep=0pt}
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\setlength{\parskip}{3pt}
+\setlength{\textfloatsep}{8pt}
+\setlength{\floatsep}{6pt}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+
+\title{\vspace{-1.5em}\textbf{Taxi-Demand Forecasting and Vehicle Repositioning in New York City}\\[3pt]
+\large IEOR 4525 --- Final Project Report}
+\author{Team members: \textit{[names]}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-1em}
+
+\begin{abstract}
+\noindent We forecast hourly Uber/Lyft (high-volume FHV) pickups in each of 257 NYC taxi zones on the $\log(1+\text{pickups})$ scale, and feed the forecasts into a fleet-repositioning linear program. Five models of increasing complexity were tuned with expanding-window cross-validation on 2023 and tested once on all of 2024 (2.26M zone-hours). XGBoost is best (test MAE $0.152$, MASE $0.649$ against a same-hour-last-week baseline), essentially tied with a random forest built on engineered ``deviation-from-normal'' features ($0.153$). Both are well ahead of the linear models ($0.166$), the historical mean ($0.193$) and the seasonal naive forecast ($0.234$). A Poisson simulation suggests most of the remaining error is count noise. Adding yellow-taxi data changes rideshare accuracy by less than $0.5\%$. In the LP, lower forecast error gives lower decision regret: XGBoost roughly halves the regret of the seasonal naive forecast.
+\end{abstract}
+
+%=====================================================================
+\section{Data and features}
+%=====================================================================
+\textbf{Sources and cleaning.} We use the NYC TLC monthly trip records for yellow, green and high-volume FHV services. Non-high-volume FHV records are excluded: they are mostly pre-arranged, small in volume, and lack a trip-distance field.
+
+\emph{Trip filters.} A trip is kept only if:
+\begin{itemize}
+  \item its pickup time falls inside the file's month;
+  \item its pickup zone is 1--263;
+  \item its duration is 1--180 minutes, its distance is 0--100 miles, and its speed is below 80 mph.
+\end{itemize}
+
+\emph{Panel construction.} Trips are aggregated with DuckDB to a \textbf{zero-filled} zone$\times$hour panel, with every zone present in every hour, so lags never skip hours. Hourly Central Park weather comes from Open-Meteo. Holidays are the US federal holidays plus Christmas Eve and New Year's Eve.
+
+\emph{Data split.} Training and CV use Jan--Nov 2023; the test set is all of 2024. The December before each period only seeds the lags.
+
+\emph{Target.} FHV is the target throughout: it is about 85\% of trips, and only 4.4\% of its zone-hours are empty (56\% for yellow, 92\% for green).
+
+\emph{Yellow-data outage.} Yellow data are missing from 21 Sep 2023 13:00 to 25 Sep 00:00. We impute this gap from the same hour one week before and after, and use the imputed values only as lag features, never as yellow targets.
+
+\emph{Zone filter.} We drop zones averaging under one FHV pickup per day in Jan--Jun 2023 (months that are always in training). This leaves \textbf{257 zones}, with $2{,}060{,}112$ training rows and $2{,}257{,}488$ test rows. The target has mean $3.98$ ($\approx$53 trips) and maximum $7.65$ ($\approx$2{,}100 trips).
+
+\textbf{Features and leakage rule.} Every feature for hour $h$ uses only hours $\le h-1$: series are shifted before any window is applied, and weather is lagged one hour. Table~\ref{tab:features} lists the 33 shared features.
+
+\begin{table}[H]
+\centering\small
+\caption{Shared features (all windows end at $h-1$; pickup-based features on the log scale).}
+\label{tab:features}
+\begin{tabularx}{\textwidth}{@{}p{3.1cm}L@{}}
+\toprule
+Group & Columns \\
+\midrule
+Zone, calendar & \code{zone}, \code{borough}, \code{hour_of_day}, \code{dow}, \code{month}, \code{is_weekend}, \code{is_holiday} \\
+Lags & \code{lag1}, \code{lag2}, \code{lag3}, \code{lag24}, \code{lag168} \\
+Rolling and trends & \code{roll3}, \code{roll24}, \code{roll168}, \code{roll24_std}; \code{trend_3v24} $=$ roll3$-$roll24, \code{trend_lag1v2} $=$ lag1$-$lag2, \code{trend_dayvweek} $=$ lag24$-$lag168 \\
+Nearby zones & \code{nb_lag1}, \code{nb_roll3}, \code{nb_lag24}: mean over adjacent zones (polygons within 100 ft, from the shapefile) \\
+Recent drop-offs & \code{drop_1h}, \code{drop_3h} (FHV), \code{drop_all_3h} (all services) \\
+Congestion & \code{dur_3h} (zone's mean trip duration, last 3 h; city value if empty), \code{city_speed_1h}, \code{city_dur_1h} \\
+Weather & \code{temp_c}, \code{precip_mm}, \code{precip_3h}, \code{snow_cm}, \code{is_raining} ($>0.1$ mm) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Choice of windows.} Each window matches a time scale in the data:
+\begin{itemize}
+  \item \emph{3 hours} is the ``current regime''. It smooths the Poisson noise of a single hour but still reacts to events or rain within the same part of the day.
+  \item \emph{24 hours} spans one daily cycle, so \code{roll24} measures the zone's level without time-of-day bias.
+  \item \emph{168 hours} spans one weekly cycle, the dominant seasonal pattern.
+  \item \emph{Trends} compare a short window with a long one.
+  \item \emph{Recent drop-offs} use 1 and 3 hours. A typical trip lasts 15--20 minutes, so cars that dropped off in the last few hours are probably still nearby and available; longer windows would mostly count cars that have left.
+  \item \emph{Congestion.} Zone-level congestion uses 3 hours because single hours are often empty. City-wide measures aggregate thousands of trips, so 1 hour is precise enough.
+\end{itemize}
+
+%=====================================================================
+\section{Validation and metrics}
+%=====================================================================
+Shuffled $k$-fold would let a model train on the future, so we use expanding windows. Fold $k\in\{1,\dots,5\}$ trains on January through the month before its validation month (Jul, Aug, Sep, Oct, Nov 2023), with 1.12M--1.88M training rows. All tuning uses these folds. The 2024 test set is used once, with models trained on Jan--Nov 2023 and not refit.
+
+Metrics, all on the log scale:
+\begin{itemize}
+  \item \textbf{MAE}: an MAE of 0.15 means forecasts are typically about 15\% off.
+  \item \textbf{RMSE}, which weights large misses more.
+  \item \textbf{MASE} $=$ MAE$_\text{model}$/MAE$_\text{seasonal naive}$ on the same rows. The seasonal naive forecast is $\hat y_h=y_{h-168}$.
+\end{itemize}
+We also report MAE in trips.
+
+Busy periods are defined two ways: (i) zone-hours above the zone's 95th percentile in Jan--Jun 2023, and (ii) the 20 busiest city-wide hours of 2024. Bias $=$ mean$(\hat y-y)$.
+
+%=====================================================================
+\section{Models}
+%=====================================================================
+\subsection{Historical mean}
+The historical mean predicts each zone-hour from an average of comparable training hours, with no information about the current day. Table~\ref{tab:hm} shows the main variants:
+\begin{itemize}
+  \item Averaging by zone$\times$hour alone is worse than copying last week; adding day of week fixes this.
+  \item Treating the six major holidays as Sundays helps. Doing the same for all federal holidays hurts, because Columbus Day and Veterans Day are workdays.
+  \item Exponential decay with an 8-week half-life beats hard 8- or 16-week windows.
+\end{itemize}
+The final model fits in 0.3\,s and is a 0.6\,MB lookup table.
+
+\begin{table}[H]
+\centering\small
+\caption{Historical-mean variants (5-fold CV means).}
+\label{tab:hm}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Variant & MAE & RMSE & MASE \\
+\midrule
+Seasonal naive (\code{lag168}) & 0.2364 & 0.3568 & 1.000 \\
+zone $\times$ hour & 0.2760 & 0.3825 & 1.175 \\
+zone $\times$ dow $\times$ hour & 0.1906 & 0.2829 & 0.809 \\
+\quad + major holidays as Sunday & 0.1880 & 0.2775 & 0.799 \\
+\quad + major holidays, last 8 weeks only & 0.1913 & 0.2828 & 0.812 \\
+\quad \textbf{+ major holidays, 8-week half-life (final)} & \textbf{0.1865} & \textbf{0.2748} & \textbf{0.792} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Linear regression and Lasso}
+\textbf{One-hot encoding.} A categorical variable with $K$ levels (e.g.\ zone) becomes $K-1$ binary columns, so each level gets its own coefficient. One reference level is dropped to avoid collinearity with the intercept. Numerical features are standardised.
+
+\textbf{Feature sets.} The baseline one-hot encodes zone, hour and day of week; \code{borough}, \code{is_weekend} and \code{month} are excluded. An additive model forces all zones to share one daily shape, so we added two interactions: \code{zone_hour} (6{,}168 levels) and \code{hour_of_week} (168 levels). Combining them (6{,}338 coefficients) cut CV MAE by 8\% (Table~\ref{tab:lin}).
+
+\textbf{Final OLS model.} It reaches \textbf{2024 MAE 0.1659} with a 55\,s fit. About 0.4\% of its predictions are negative, and clipping them at zero helps only marginally.
+
+The \textbf{Lasso} minimises $\frac{1}{2n}\lVert y-X\beta-\beta_0\rVert^2+\alpha\lVert\beta\rVert_1$. It was fit on a GPU with cuML's OWL-QN solver on the sparse $2.06\text{M}\times6{,}338$ design, for six values of $\alpha$.
+
+\begin{table}[H]
+\centering\small
+\caption{Left: linear-regression feature sets. Right: effect of the Lasso penalty $\alpha$ on the interaction model (5-fold CV means).}
+\label{tab:lin}
+\begin{tabular}[t]{@{}lcc@{}}
+\toprule
+OLS configuration & MAE & RMSE \\
+\midrule
+Baseline (zone, hour, dow) & 0.1823 & 0.2641 \\
+Hour of week & 0.1769 & 0.2583 \\
+Zone-hour & 0.1754 & 0.2538 \\
+\textbf{Combined interactions} & \textbf{0.1677} & \textbf{0.2455} \\
+Combined + cyclic month & 0.1678 & 0.2456 \\
+\bottomrule
+\end{tabular}\hfill
+\begin{tabular}[t]{@{}lccr@{}}
+\toprule
+Lasso $\alpha$ & MAE & RMSE & Nonzero \\
+\midrule
+$1\cdot10^{-5}$ & 0.1676 & 0.2455 & 6,324 \\
+$\mathbf{3\cdot10^{-5}}$ & \textbf{0.1675} & \textbf{0.2455} & 6,267 \\
+$1\cdot10^{-4}$ & 0.1678 & 0.2459 & 6,002 \\
+$3\cdot10^{-4}$ & 0.1702 & 0.2491 & 4,881 \\
+$1\cdot10^{-3}$ & 0.1784 & 0.2601 & 1,571 \\
+$3\cdot10^{-3}$ & 0.1848 & 0.2698 & 101 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Effect of the regularisation parameter.}
+\begin{itemize}
+  \item For $\alpha\le10^{-4}$ the Lasso is essentially OLS.
+  \item Larger $\alpha$ first zeroes the zone$\times$hour interactions: 75\% are zero at $10^{-3}$ and 98\% at $3\cdot10^{-3}$. The error climbs almost back to the baseline model's.
+  \item With over 300 rows per coefficient there is little variance for the penalty to remove, so shrinkage mostly adds bias.
+\end{itemize}
+
+\textbf{Chosen penalty.} $\alpha=3\cdot10^{-5}$ zeroes only 66 coefficients. It reaches \textbf{2024 MAE 0.1657}, 0.1\% better than OLS, at 13$\times$ the fit time. The solver did not fully converge (relative duality gap 2.6\%), but CV and test results match OLS closely.
+
+For linear models, \emph{feature engineering mattered far more than regularisation}.
+
+\subsection{Random forest}
+A random forest averages deep trees, each grown on a bootstrap sample and choosing each split from a random subset of features. Averaging these decorrelated, high-variance trees reduces variance. More trees therefore cannot overfit; complexity is controlled by leaf size, depth and rows per tree. We trained on a GPU with cuML, which matched scikit-learn's accuracy on one fold (MAE 0.1568 vs 0.1567) and was about 6$\times$ faster (17\,s vs 99\,s).
+
+\textbf{Engineered features.} Trees cannot add or subtract columns, so we supply ``how unusual is now'' directly:
+\begin{itemize}
+  \item \code{hm_prior}: the historical-mean forecast. It is computed inside \code{fit} with leave-one-out encoding to avoid leakage.
+  \item Deviations from that prior at the zone, borough and city level: \code{dev1}, \code{dev24}, \code{dev168}, \code{dev_roll3}, \code{city_dev*}, \code{boro_dev*}, \code{drop_dev*}.
+  \item Ready-made forecasts \code{fc1}, \code{fc3}, \code{fc24} $=$ prior $+$ deviation.
+  \item Pickups in the last 15 and 30 minutes of the previous hour, from the raw trip files.
+\end{itemize}
+
+\textbf{Rejected variants.}
+\begin{itemize}
+  \item Ride-\emph{request} counts were rejected as leakage: a request appears in TLC data only if it became a trip, often in the target hour.
+  \item Using the prior as a residual target instead of as a feature was much worse (0.1898).
+\end{itemize}
+
+\textbf{Ablation.} In Table~\ref{tab:rf}, each feature group lowers validation and training error together, which suggests it adds signal rather than memorisation.
+
+\begin{table}[H]
+\centering\small
+\caption{Random-forest ablation (folds 1, 3, 5; 40 trees).}
+\label{tab:rf}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Features & Val MAE & Val RMSE & Train MAE \\
+\midrule
+33 shared features & 0.1744 & 0.2532 & 0.1534 \\
++ \code{hm_prior} & 0.1661 & 0.2425 & 0.1439 \\
++ zone, city, borough and drop-off deviations & 0.1595 & 0.2354 & 0.1392 \\
++ \code{fc1}, \code{fc3}, \code{fc24} & 0.1584 & 0.2337 & 0.1389 \\
++ sub-hour pickups (final feature set) & \textbf{0.1578} & \textbf{0.2326} & 0.1384 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Tuning.} We swept one parameter at a time, recording training MAE so each sweep doubles as a validation curve:
+\begin{itemize}
+  \item For leaf sizes 5--20, validation error was flat while training error kept falling and model size doubled, a sign of fitting noise.
+  \item Letting every split see all features was worse, consistent with correlated trees.
+  \item Depth caps did not help.
+\end{itemize}
+Final settings: 100 trees (the curve is flat after 100: 0.1563 vs 0.1562 at 200), leaf size 20, 1/3 of features per split, 50\% of rows per tree, and 256 bins.
+
+\textbf{Median calibration.} A forest predicts leaf means, but MAE is minimised by the median. A bin-wise median calibration learned on the last 30 training days lowered MAE in every fold (0.1574$\to$0.1569).
+
+\textbf{Results.} Final CV \textbf{MAE is 0.1536}, best in all five months. Permutation importance is dominated by \code{hm_prior}, \code{fc3} and \code{fc1}. Weather has near-zero importance; even the \emph{actual} target-hour weather did not help. A likely reason is that at a one-hour horizon, the effect of weather is already visible in recent pickups.
+
+\textbf{PCA.} PCA zone ``fingerprints'' and PCA of the lag block added at most 0.0002. Replacing the 14 lag columns with 8 components (99.5\% of their variance) made the forest slightly \emph{worse}, which suggests the discarded variance holds the small differences that signal change.
+
+\subsection{XGBoost}
+Boosting adds trees sequentially, $\hat y^{(t)}=\hat y^{(t-1)}+\eta f_t(x)$, each fitted to the current residual gradient. XGBoost minimises a second-order expansion of the loss plus $\gamma T+\tfrac12\lambda\sum_j w_j^2+\alpha\sum_j|w_j|$. This gives leaf weights $w_j^\ast=-\operatorname{sign}(G_j)\max(|G_j|-\alpha,0)/(H_j+\lambda)$, where $G_j$ and $H_j$ are the sums of gradients and Hessians in leaf $j$ (for squared error, $h_i=1$). The tuning parameters follow from this formula:
+\begin{itemize}
+  \item \textbf{Number of trees}: the number of boosting rounds. Unlike in a forest, too many rounds can overfit, so we chose it by early stopping.
+  \item \textbf{Learning rate} $\eta$: the fraction of each new tree's correction added to the model, i.e.\ a step size in \emph{function space}. Smaller steps generalise better but need proportionally more trees.
+  \item \textbf{Max depth}: split levels per tree, i.e.\ the order of feature interactions.
+  \item \textbf{Min child weight}: the minimum Hessian sum $H_j$ in a leaf. With squared error this is simply the minimum number of rows per leaf.
+  \item \textbf{Row/column subsampling}: each tree sees a random fraction of rows (drawn without replacement, i.e.\ stochastic gradient boosting) and of features. This decorrelates the trees and regularises.
+  \item \textbf{L2 ($\lambda$) / L1 ($\alpha$) leaf regularisation}: $\lambda$ shrinks every leaf weight, most strongly for small leaves (a leaf with $H_j=\lambda$ is halved). $\alpha$ soft-thresholds weak leaves to exactly zero. Both also penalise the split gain.
+\end{itemize}
+
+\textbf{Setup and tuning.} We used the 33 shared features, with zone and borough as native categoricals, the GPU histogram method and a squared-error objective. Parameters were tuned in stages on 5-fold CV RMSE (Table~\ref{tab:xgb}, Figure~\ref{fig:xgb}):
+\begin{itemize}
+  \item Depth 6 beat deeper trees.
+  \item No subsampling beat every subsampled setting, possibly because two million rows already give each tree ample data.
+  \item Strong L2 with moderate L1 gave the largest gain among the grid searches.
+  \item $\eta=0.02$ hit the 10{,}000-tree cap with no gain.
+\end{itemize}
+A 40-trial Optuna search reached about the same CV RMSE (0.2282), so the sequential result was kept.
+
+\textbf{Final model.} It has 5{,}072 trees, trains in 52\,s and reaches \textbf{2024 MAE 0.1517}.
+
+\textbf{Caveats.} XGBoost was tuned on RMSE, while the forest was tuned on MAE. CV early stopping used the validation month, which makes the XGBoost CV numbers slightly optimistic; the test model uses a fixed tree count, so the 2024 results are unaffected.
+
+\textbf{Importance.} By average gain per split, \code{lag168} and \code{lag1} dominate.
+
+\begin{table}[H]
+\centering\small
+\caption{XGBoost sequential tuning (5-fold CV).}
+\label{tab:xgb}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Step & RMSE & MAE & Median trees \\
+\midrule
+Defaults ($\eta=0.3$, depth 6, min child weight 1, $\lambda=1$, $\alpha=0$) & 0.2354 & 0.1600 & 398 \\
+1: $\eta=0.1$, row/column subsample 0.8 & 0.2324 & 0.1586 & 1,211 \\
+2: depth 6, min child weight 10 (grid $\{4,6,8,10\}\times\{1,10,50,200\}$) & 0.2319 & 0.1585 & 1,221 \\
+3: subsample 1.0, colsample 1.0 (grid $0.5$--$1.0$) & 0.2311 & 0.1570 & 1,385 \\
+4: $\lambda=300$, $\alpha=3$ (grid $\lambda\in[0,300]$, $\alpha\in[0,10]$) & 0.2288 & 0.1555 & 2,290 \\
+5: $\eta=0.05$ (vs 0.1, 0.02) & \textbf{0.2284} & \textbf{0.1550} & 5,072 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.32\textwidth}\includegraphics[width=\textwidth]{xgboost_24_0.png}\end{subfigure}
+\begin{subfigure}{0.32\textwidth}\includegraphics[width=\textwidth]{xgboost_28_1.png}\end{subfigure}
+\begin{subfigure}{0.32\textwidth}\includegraphics[width=\textwidth]{xgboost_32_2.png}\end{subfigure}
+\caption{XGBoost tuning grids (5-fold CV RMSE; lighter is better): depth $\times$ min child weight, row $\times$ column subsampling, L2 $\times$ L1.}
+\label{fig:xgb}
+\end{figure}
+
+%=====================================================================
+\section{Evaluation on 2024}
+%=====================================================================
+\begin{table}[H]
+\centering\small
+\caption{Cross-validation and 2024 test results (models trained once on Jan--Nov 2023).}
+\label{tab:main}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+& \multicolumn{2}{c}{CV (Jul--Nov 2023)} & \multicolumn{4}{c}{Test (2024)} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-7}
+Model & MAE & RMSE & MAE & RMSE & MASE & MAE (trips) \\
+\midrule
+\textbf{XGBoost} & 0.1550$^\dagger$ & 0.2284$^\dagger$ & \textbf{0.1517} & \textbf{0.2242} & \textbf{0.649} & 10.71 \\
+Random forest & 0.1536 & 0.2286 & 0.1526 & 0.2300 & 0.653 & 10.68 \\
+Lasso & 0.1675 & 0.2455 & 0.1657 & 0.2471 & 0.709 & 12.35 \\
+Linear regression & 0.1677 & 0.2455 & 0.1659 & 0.2471 & 0.710 & 12.38 \\
+Historical mean & 0.1865 & 0.2748 & 0.1929 & 0.2829 & 0.825 & 15.70 \\
+Seasonal naive & 0.2364 & 0.3568 & 0.2337 & 0.3580 & 1.000 & 18.85 \\
+\bottomrule
+\multicolumn{7}{@{}l}{\footnotesize $^\dagger$ early stopping on the validation month. The random forest also uses $\sim$20 engineered features.}
+\end{tabular}
+\end{table}
+
+The tree models cut error by 35\% relative to the seasonal baseline and by 21\% relative to the historical mean. Test MAE matches or slightly beats CV for every model except the historical mean, whose profile is frozen at November 2023. This indicates that tuning did not overfit the validation months.
+
+\begin{table}[H]
+\centering\small
+\caption{2024 test MAE (MASE) by borough and demand level (actual trips per zone-hour).}
+\label{tab:break}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+& XGBoost & Random forest & Linear reg. & Hist.\ mean \\
+\midrule
+Manhattan & 0.130 (0.59) & 0.130 (0.59) & 0.148 (0.67) & 0.180 (0.81) \\
+Brooklyn & 0.141 (0.63) & 0.143 (0.64) & 0.156 (0.69) & 0.187 (0.83) \\
+Queens & 0.166 (0.68) & 0.167 (0.69) & 0.179 (0.74) & 0.200 (0.83) \\
+Staten Island & 0.229 (0.73) & 0.228 (0.73) & 0.239 (0.77) & 0.253 (0.81) \\
+\midrule
+0 trips & 0.413 (0.97) & 0.412 (0.97) & 0.460 (1.08) & 0.444 (1.04) \\
+21--100 & 0.135 (0.64) & 0.136 (0.65) & 0.147 (0.70) & 0.170 (0.81) \\
+300+ & 0.093 (0.50) & 0.092 (0.50) & 0.123 (0.66) & 0.165 (0.89) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Breakdowns} (Table~\ref{tab:break}, Figure~\ref{fig:hour}):
+\begin{itemize}
+  \item \emph{Borough.} Manhattan is easiest and Staten Island hardest, mostly because of count noise. A Poisson count misses by about $1/\sqrt{\text{count}}$ in relative terms, so low-volume zones look worse on the log scale even though their MASE is close.
+  \item \emph{Demand level.} The trees' advantage grows with demand: at 300+ trips their MASE is 0.50, vs 0.66 for the linear models.
+  \item \emph{Hour of day.} All models are worst at 1--4 a.m.\ and best in the early afternoon.
+  \item \emph{Month.} XGBoost and the forest stay between 0.149 and 0.157 in every month of 2024. The historical mean collapses in December (0.246), a month absent from its training data.
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.58\textwidth]{evaluation_7_0.png}
+\caption{2024 test MAE by hour of day.}
+\label{fig:hour}
+\end{figure}
+
+\textbf{Busy periods.} Every model under-predicts surges.
+\begin{itemize}
+  \item Above each zone's 95th percentile, XGBoost and the forest have MASE 0.64 and bias $-0.14$, i.e.\ they are about 13\% too low. The historical mean is worse than the naive baseline there (MASE 1.16, bias $-0.30$).
+  \item In the 20 busiest city-wide hours the forest is clearly best: MAE 0.193 and bias $-0.10$, vs 0.217 and $-0.14$ for XGBoost. Its sub-hour and city-deviation features plausibly explain this.
+\end{itemize}
+
+\textbf{Noise floor.} We treat each count as Poisson, with the forest's forecast as the rate. Under this model even the best possible forecast has log-MAE $\approx$\,0.124 on the CV rows. The forest is only 0.029 above this floor (historical mean 0.062, naive 0.112), so it removes at least 74\% of the naive forecast's reducible error (historical mean: 45\%). Real demand is over-dispersed, so the true floor is higher and these shares are lower bounds.
+
+\begin{table}[H]
+\centering\small
+\caption{2024 MAE vs months of training data, and 11-month cost (HM and OLS on CPU, others on a T4 GPU; prediction for all 2.26M rows).}
+\label{tab:size}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lccccccc|rrr@{}}
+\toprule
+Model & 1 & 2 & 3 & 4 & 6 & 8 & 11 & Fit (s) & Pred.\ (s) & Size (MB) \\
+\midrule
+Historical mean & 0.2119 & 0.1993 & 0.1962 & 0.1946 & 0.1935 & 0.1931 & 0.1929 & 0.5 & 0.6 & 0.6 \\
+Linear regression & 0.1715 & 0.1679 & 0.1669 & 0.1661 & 0.1663 & 0.1660 & 0.1659 & 70 & 4.6 & 0.1 \\
+Lasso & 0.1712 & 0.1679 & 0.1668 & 0.1661 & 0.1663 & 0.1660 & 0.1657 & 896 & 5.9 & 0.3 \\
+Random forest & 0.1623 & 0.1590 & 0.1568 & 0.1550 & 0.1540 & 0.1534 & 0.1526 & 88 & 11.4 & 514 \\
+XGBoost & 0.1685 & 0.1610 & 0.1582 & 0.1567 & 0.1547 & 0.1535 & 0.1517 & 98 & 7.4 & 53 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Training data and cost} (Table~\ref{tab:size}):
+\begin{itemize}
+  \item Simple models plateau after 3--4 months. The trees are still improving at 11 months (from 1 to 11 months: XGBoost $-10\%$, forest $-6\%$), so more history is the cheapest further gain.
+  \item The forest leads up to 8 months; XGBoost overtakes it only with the full window.
+  \item The forest's size grows linearly with data (46$\to$514 MB), while XGBoost stays small (32$\to$53 MB).
+  \item Peak RAM ranged from 0.3 GB (historical mean) to about 3.2 GB (linear models, dominated by predicting all of 2024).
+\end{itemize}
+
+\textbf{Monthly retraining} during 2024 further lowers the forest's MAE from 0.1526 to 0.1498, and the historical mean's from 0.1929 to 0.1848.
+
+%=====================================================================
+\section{Cross-source: yellow taxi vs.\ rideshare}
+%=====================================================================
+We ran XGBoost with its final settings on each target, first with the target's own 33 features and then adding the other service's 20 service-specific features.
+
+\begin{table}[H]
+\centering\small
+\caption{Cross-source experiment (XGBoost) and correlation of the two services (Jan--Nov 2023).}
+\label{tab:cross}
+\begin{tabular}[t]{@{}llccc@{}}
+\toprule
+Target & Features & CV MAE & Test MAE & $\Delta$ test \\
+\midrule
+Rideshare & own & 0.1551 & 0.1517 & -- \\
+Rideshare & + yellow & 0.1555 & 0.1519 & $+0.10\%$ \\
+Yellow & own & 0.2190 & 0.2723 & -- \\
+Yellow & + rideshare & 0.2181 & 0.2717 & $-0.24\%$ \\
+\bottomrule
+\end{tabular}\hfill
+\begin{tabular}[t]{@{}lc@{}}
+\toprule
+Correlation & All zones \\
+\midrule
+Raw log pickups, same hour & 0.50 \\
+Deviations from zone$\times$dow$\times$hour mean & 0.18 \\
+Yellow dev.\ $(h-1)\to$ rideshare dev.\ $(h)$ & 0.15 \\
+Rideshare's own dev.\ $(h-1)\to(h)$ & 0.44 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{Small effect.} Adding the other service changes MAE by under 0.5\% in either direction, and those features carry only 0.1--0.4\% of total gain. The random forest showed no change either.
+  \item \textbf{One-way help.} Rideshare data help yellow slightly (better in all five folds). Yellow data are noise for rideshare, which has about six times the volume.
+  \item \textbf{Why.} The two services are correlated (0.50), but mostly through shared time and place. Their \emph{surprises} correlate at only 0.18 (0.38 in Manhattan, $\approx$0 in Staten Island). A yellow surprise also predicts the next rideshare hour far worse than rideshare's own last hour does.
+  \item \textbf{Yellow is harder to forecast}: 78\% of its zone-hours have $\le5$ pickups. Its 2024 MAE rises because small counts became more common, yet its MASE improves (0.83$\to$0.80).
+\end{itemize}
+
+%=====================================================================
+\section{OR extension: fleet repositioning}
+%=====================================================================
+For hour $h$ we solve
+\[
+\min_{x,u}\ \sum_{i,z} c_{iz}x_{iz}+\rho\sum_z u_z \quad\text{s.t.}\quad \sum_z x_{iz}\le s_i\ \forall i,\quad \sum_i x_{iz}+u_z\ge d_z\ \forall z,\quad x,u\ge0,
+\]
+with these parameters:
+\begin{itemize}
+  \item $c_{iz}$: straight-line centroid distance in miles (median 8.9).
+  \item $s_i$ (supply): $0.8\times$ drop-offs in zone $i$ during $h-1$, which is known in advance. The fleet is slightly short: on average 24{,}106 cars vs 31{,}840 rides.
+  \item $d_z = \operatorname{round}(e^{\hat y_z}-1)$, from each model's forecast.
+  \item $\rho\in\{1,3,10\}$: the penalty in miles per unmet ride. Varying $\rho$ yields alternative recommendations.
+\end{itemize}
+Pairs with $c_{iz}>\rho$ are dropped, since such a move is never optimal. As a transportation problem with integer data, the LP has integral optima.
+
+\textbf{Evaluation.} We used 120 hours of 2024: 100 random hours plus the 20 busiest. Each plan is scored against \emph{actual} pickups, with unmoved cars staying where they are. \textbf{Regret} is a plan's realised cost minus the cost of the oracle plan built from actual demand. Random-forest predictions were not available to this notebook.
+
+\begin{table}[H]
+\centering\small
+\caption{Mean regret per hour as \% of oracle cost (all 120 hours), and mean regret in normal vs busy hours.}
+\label{tab:lp}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccc|rr|rr@{}}
+\toprule
+& \multicolumn{3}{c|}{Regret \% of oracle} & \multicolumn{2}{c|}{$\rho=3$ regret} & \multicolumn{2}{c}{$\rho=10$ regret} \\
+Policy & $\rho=1$ & $\rho=3$ & $\rho=10$ & normal & busy & normal & busy \\
+\midrule
+Seasonal naive & 3.6 & 7.0 & 9.4 & 1,685 & 2,735 & 7,307 & 11,100 \\
+Historical mean & 3.1 & 6.9 & 8.9 & 1,303 & 4,451 & 5,863 & 15,769 \\
+Linear regression & 1.9 & 4.2 & 6.4 & 1,059 & 1,465 & 5,152 & 6,704 \\
+Lasso & 1.9 & 4.2 & 6.4 & 1,060 & 1,468 & 5,153 & 6,659 \\
+\textbf{XGBoost} & \textbf{1.8} & \textbf{4.0} & \textbf{5.3} & \textbf{979} & 1,486 & \textbf{4,511} & \textbf{4,265} \\
+No move & 1.9 & 6.4 & 11.8 & 1,766 & \textbf{1,345} & 10,670 & 6,409 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{lp_extension_20_0.png}
+\caption{Forecast RMSE vs mean regret relative to the oracle, for $\rho=1,3,10$.}
+\label{fig:lp}
+\end{figure}
+
+\textbf{Does better accuracy give better decisions?} Yes, on average:
+\begin{itemize}
+  \item \emph{Regret follows accuracy.} For every $\rho$ the regret ranking matches the accuracy ranking (Figure~\ref{fig:lp}), and XGBoost roughly halves the seasonal naive forecast's regret.
+  \item \emph{The value of forecasting grows with $\rho$.} At $\rho=1$ only short moves pay, and not moving at all is nearly as good as the best forecast. At $\rho=10$ the LP moves 1{,}200--1{,}700 cars per hour, and forecast quality matters a lot.
+  \item \emph{Busy hours expose under-prediction.} At $\rho=1$ and $3$, the no-move policy beats every forecast in the 20 busiest hours: under-predicted surges lead the LP to move cars away from zones that end up short. The historical mean, with the largest surge bias, has the worst busy-hour regret.
+  \item \emph{Asymmetric costs.} Under-prediction costs $\rho$ per lost ride, while over-prediction costs only driving, so an upper-quantile forecast would likely reduce regret.
+\end{itemize}
+\textbf{Limitations}: straight-line distances, drop-offs as a proxy for supply, instant arrival within the hour, a single service, and point forecasts.
+
+%=====================================================================
+\section{Conclusions}
+%=====================================================================
+\begin{itemize}
+  \item \textbf{Complexity pays, with diminishing returns.} Relative to the seasonal naive forecast, the historical mean cuts 2024 MAE by 17\%, the interaction-based linear models by 29\%, and the tree ensembles by 35\%. XGBoost and the random forest are nearly tied: XGBoost uses only the shared features and is 10$\times$ smaller, while the forest handles city-wide surges best.
+  \item \textbf{Representation over regularisation.} Interactions improved OLS by 8\%, while the best Lasso penalty improved it by only 0.1\%. For the forest, deviation-from-normal features took validation MAE from 0.1744 to 0.1578, while PCA re-expressions did not help.
+  \item \textbf{Most remaining error is noise}, except in surges, which every model under-predicts.
+  \item \textbf{Tree models keep improving with more data}, while simple models plateau after 3--4 months. Monthly retraining helps further.
+  \item \textbf{Cross-source data add little.} Yellow and rideshare demand share time-and-place patterns, but their surprises are only weakly linked.
+  \item \textbf{Better forecasts give better repositioning decisions.} However, surge under-prediction can make acting on a forecast worse than not moving in the busiest hours.
+\end{itemize}
+
+\textbf{Recommendations:}
+\begin{itemize}
+  \item Deploy XGBoost with monthly retraining, and keep the historical mean as a fallback.
+  \item Address surges by blending in the random forest at peak hours, or by using a quantile loss aligned with repositioning cost.
+  \item Extend the training history before further tuning.
+\end{itemize}
+
+\end{document}
